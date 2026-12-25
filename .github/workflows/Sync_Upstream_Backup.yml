@@ -30,11 +30,13 @@ jobs:
           set -euo pipefail
           releases=$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=15")
           match=$(echo "$releases" | jq -r --arg f "$TARGET_FILE" '
-            .[] | select(.draft == false) |
-            . as $r |
-            (.assets[] | select(.name == $f)) |
-            "\($r.tag_name)\t\(.browser_download_url)\t\($r.html_url)"
-          ' | head -n 1)
+            [
+              .[] | select(.draft == false) |
+              . as $r |
+              (.assets[] | select(.name == $f)) |
+              "\($r.tag_name)\t\(.browser_download_url)\t\($r.html_url)"
+            ] | first // empty
+          ')
 
           if [ -z "$match" ]; then
             echo "::warning::No upstream release containing ${TARGET_FILE} found in last 15 releases."
@@ -48,7 +50,7 @@ jobs:
           BACKUP_TAG="upstream-${UPSTREAM_TAG}"
 
           echo "Found upstream release: ${UPSTREAM_TAG}"
-          if gh release view "$BACKUP_TAG" >/dev/null 2>&1; then
+          if gh release view "$BACKUP_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Backup release ${BACKUP_TAG} already exists; skipping."
             echo "SKIP=true" >> "$GITHUB_ENV"
             exit 0
@@ -85,6 +87,7 @@ jobs:
           EOF
 
           gh release create "${BACKUP_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
             "backup/${TARGET_FILE}" \
             "backup/sha256sums.txt" \
             --title "[Upstream Backup] ${UPSTREAM_TAG}" \
@@ -99,6 +102,6 @@ jobs:
             --jq "[.[] | select(.tag_name | startswith(\"upstream-\"))] | sort_by(.created_at) | reverse | .[${KEEP_BACKUPS}:] | .[].tag_name" | while read -r old_tag; do
             if [ -n "$old_tag" ]; then
               echo "Pruning old upstream backup: $old_tag"
-              gh release delete "$old_tag" --yes --cleanup-tag || true
+              gh release delete "$old_tag" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag || true
             fi
           done
