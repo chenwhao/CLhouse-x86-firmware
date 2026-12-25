@@ -1,56 +1,53 @@
-#
-# This is free software, licensed under the MIT License.
-# See /LICENSE for more information.
-#
-# Description: Build immortalwrt x86/64 (generic, squashfs + combined-efi) using GitHub Actions
-#
-# Layout:
-#   config/DEVICE_generic.config  full .config (762 packages, trimmed to squashfs-combined-efi.img.gz)
-#   config/seed.config            package list source; change packages here, then run with fresh=true
-#   diy_script/                   feeds + custom packages + small patches (adapted from OpenWrtAction, MIT)
-#
-# Build cost: ~3.5 h per run with the full package set on a GitHub-hosted runner.
-# Build tree goes to /mnt (large data disk) because build_dir can reach ~36 GB.
-# Only immortalwrt-x86-64-generic-squashfs-combined-efi.img.gz (+ manifest) is published.
-
 name: Build_x86
 
 on:
   workflow_dispatch:
     inputs:
-      fresh:
-        description: 'Ignore previous config and regenerate from config/seed.config'
+      source_branch:
+        description: 'ImmortalWrt git branch (e.g. openwrt-25.12)'
+        required: false
+        type: string
+        default: 'openwrt-25.12'
+      publish_release:
+        description: 'Publish compiled firmware to GitHub Releases'
         required: false
         type: boolean
-        default: false
+        default: true
+  schedule:
+    # Monthly verification & backup build: 1st of every month at 20:00 UTC (2nd 04:00 CST)
+    - cron: '0 20 1 * *'
 
 permissions:
-  contents: write   # create releases and tags
-  actions: write    # prune old workflow artifacts
+  contents: write
+  actions: write
 
 concurrency:
   group: build-x86
   cancel-in-progress: false
 
 env:
-  # immortalwrt source; bump the branch here on major releases (openwrt-25.12 -> next)
   SOURCE_REPO: https://github.com/immortalwrt/immortalwrt.git
-  SOURCE_BRANCH: openwrt-25.12
   TARGET_FILE: immortalwrt-x86-64-generic-squashfs-combined-efi.img.gz
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 240
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve Branch
+        run: |
+          BRANCH="${{ inputs.source_branch }}"
+          [ -z "$BRANCH" ] && BRANCH="openwrt-25.12"
+          echo "SOURCE_BRANCH=${BRANCH}" >> "$GITHUB_ENV"
+          echo "Target ImmortalWrt branch: ${BRANCH}"
 
       - name: Prepare Work Directory And Disk
         run: |
           df -hT /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/share/swift /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL
-          # Prefer the large data disk at /mnt; fall back to the home directory.
           if [ -d /mnt ] && [ -w /mnt ] && [ "$(df --output=avail -BG /mnt | tail -n 1 | tr -dc '0-9')" -gt 40 ]; then
             WORK=/mnt/work
           else
@@ -65,7 +62,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get -qq update
-          sudo apt-get -qq install $(cat diy_script/immortalwrt_dependence)
+          sudo apt-get -qq install -y $(cat diy_script/immortalwrt_dependence)
 
       - name: Clone ImmortalWrt Source
         working-directory: ${{ env.WORK }}
@@ -73,19 +70,25 @@ jobs:
           git clone -b "${SOURCE_BRANCH}" --single-branch "${SOURCE_REPO}" openwrt
           git -C openwrt log -1 --format='source %H %cd %s'
 
-      - name: DIY Part 1 (before feeds update)
+      - name: Restore Source Download Cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WORK }}/openwrt/dl
+          key: dl-${{ env.SOURCE_BRANCH }}-${{ hashFiles('config/seed.config', 'diy_script/custom_feeds_and_packages.sh') }}
+          restore-keys: |
+            dl-${{ env.SOURCE_BRANCH }}-
+
+      - name: DIY Part 1 (Custom Feeds & Packages)
         working-directory: ${{ env.WORK }}/openwrt
         run: |
           chmod +x "$GITHUB_WORKSPACE/diy_script/immortalwrt_diy/diy-part1.sh"
           "$GITHUB_WORKSPACE/diy_script/immortalwrt_diy/diy-part1.sh"
-          echo "feeds.conf.default:"
-          cat feeds.conf.default
 
       - name: Update Feeds
         working-directory: ${{ env.WORK }}/openwrt
         run: ./scripts/feeds update -a
 
-      - name: DIY Part 2 (after feeds update)
+      - name: DIY Part 2 (Toolchain & CLHouse Defaults)
         working-directory: ${{ env.WORK }}/openwrt
         run: |
           chmod +x "$GITHUB_WORKSPACE/diy_script/immortalwrt_diy/diy-part2.sh"
@@ -97,82 +100,161 @@ jobs:
           ./scripts/feeds update -i
           ./scripts/feeds install -a
 
-      - name: DIY Part 3 (after feeds install, patches the immortalwrt feed)
+      - name: DIY Part 3 (Post-Install Hook)
         working-directory: ${{ env.WORK }}/openwrt
         run: |
           chmod +x "$GITHUB_WORKSPACE/diy_script/immortalwrt_diy/diy-part3.sh"
           "$GITHUB_WORKSPACE/diy_script/immortalwrt_diy/diy-part3.sh"
 
-      - name: Apply Default Config
+      - name: Generate Config From Seed
         working-directory: ${{ env.WORK }}/openwrt
         run: |
-          if [ "${{ inputs.fresh }}" = "true" ]; then
-            cp "$GITHUB_WORKSPACE/config/seed.config" .config
-            echo "Using config/seed.config (fresh)"
-          else
-            cp "$GITHUB_WORKSPACE/config/DEVICE_generic.config" .config
-            echo "Using config/DEVICE_generic.config"
-          fi
+          cp "$GITHUB_WORKSPACE/config/seed.config" .config
           make defconfig
-          cp .config "$GITHUB_WORKSPACE/config/DEVICE_generic.config"
-          echo "--- image selection after defconfig ---"
-          grep -E '^(# )?CONFIG_(TARGET_ROOTFS_(SQUASHFS|EXT4FS|TARGZ|INITRAMFS)|GRUB_(EFI_)?IMAGES|QCOW2_IMAGES|VDI_IMAGES|VMDK_IMAGES|VHDX_IMAGES|TARGET_IMAGES_GZIP)=' .config
+          echo "=== Image & Partition Options ==="
+          grep -E '^(# )?CONFIG_(TARGET_ROOTFS_(SQUASHFS|EXT4FS|TARGZ|INITRAMFS)|GRUB_(EFI_)?IMAGES|QCOW2_IMAGES|VDI_IMAGES|VMDK_IMAGES|VHDX_IMAGES|TARGET_IMAGES_GZIP|TARGET_KERNEL_PARTSIZE|TARGET_ROOTFS_PARTSIZE|USE_APK)=' .config
+          echo "=== Enabled Packages Count ==="
+          grep -c '^CONFIG_PACKAGE_.*=y$' .config
+          # Guard against accidental Rust host toolchain pull-in
+          if grep -q '^CONFIG_PACKAGE_shadowsocks-rust' .config; then
+            echo "::warning::shadowsocks-rust was selected in .config!"
+          fi
 
-      - name: Download
-        continue-on-error: true
+      - name: Download Packages
         working-directory: ${{ env.WORK }}/openwrt
-        run: make -j$(nproc) download
-
-      - name: Compile
-        working-directory: ${{ env.WORK }}/openwrt
-        run: make -j$(nproc) V=s
-
-      - name: Collect Firmware
         run: |
+          make -j$(nproc) download || true
+          find dl -size -1024c -exec ls -l {} \; -exec rm -f {} \;
+          make -j$(nproc) download
+
+      - name: Compile Firmware
+        working-directory: ${{ env.WORK }}/openwrt
+        run: |
+          echo "Starting parallel compile with $(nproc) threads..."
+          make -j$(nproc) || (echo "::warning::Parallel build failed; retrying single-threaded with verbose output..." && make -j1 V=s)
+
+      - name: Collect And Verify Firmware Integrity
+        run: |
+          set -euo pipefail
           mkdir -p out
-          cp "$WORK/openwrt/.config" out/DEVICE_generic.generated.config
+          cp "$WORK/openwrt/.config" out/CLHouse-x86-64.generated.config
+
           found=$(find "$WORK/openwrt/bin" -name "${TARGET_FILE}" | head -n 1)
           if [ -z "$found" ]; then
-            echo "::error::${TARGET_FILE} not found in openwrt/bin:"
+            echo "::error::${TARGET_FILE} not found in openwrt/bin!"
             find "$WORK/openwrt/bin" -maxdepth 4 -type f | head -50
             exit 1
           fi
-          cp "$found" out/
-          base="${found%.img.gz}"
-          [ -f "${base}.manifest" ] && cp "${base}.manifest" out/
-          ls -lh out/
-          sha256sum out/*
 
-      - name: Upload Artifact
+          cp "$found" "out/${TARGET_FILE}"
+          gzip -t "out/${TARGET_FILE}"
+
+          manifest=$(find "$(dirname "$found")" -name "*.manifest" | head -n 1 || true)
+          if [ -z "$manifest" ] || [ ! -f "$manifest" ]; then
+            echo "::error::Manifest file not found alongside firmware!"
+            exit 1
+          fi
+          cp "$manifest" "out/immortalwrt-x86-64-generic-squashfs-combined-efi.manifest"
+
+          echo "=== Verifying Mandatory CLHouse Packages ==="
+          REQUIRED_PKGS=(
+            openssh-server
+            openssh-sftp-server
+            kmod-igc
+            kmod-tcp-bbr
+            kmod-nft-fullcone
+            kmod-nft-offload
+            dnsmasq-full
+            firewall4
+            tailscale
+            luci-app-tailscale-community
+            luci-app-passwall2
+            xray-core
+            sing-box
+            hysteria
+            chinadns-ng
+            luci-app-openclash
+            luci-theme-vantage
+            luci-app-vantage
+            luci-app-vantage-tailscale
+            luci-theme-7dollar
+            luci-theme-argon
+            luci-app-ghfu
+            luci-app-bandix-plus
+            bandix-plus
+            luci-app-ksmbd
+            ksmbd-server
+            luci-app-ddns-go
+            ddns-go
+            luci-app-statistics
+            collectd
+            luci-app-ttyd
+            luci-app-commands
+            luci-app-diskman
+            flock
+            iputils-arping
+          )
+
+          missing=()
+          for pkg in "${REQUIRED_PKGS[@]}"; do
+            if ! grep -qE "^${pkg} " "out/immortalwrt-x86-64-generic-squashfs-combined-efi.manifest"; then
+              missing+=("$pkg")
+            fi
+          done
+
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing required CLHouse packages in manifest: ${missing[*]}"
+            exit 1
+          fi
+          echo "All ${#REQUIRED_PKGS[@]} mandatory CLHouse packages verified present."
+
+          (cd out && sha256sum "${TARGET_FILE}" "immortalwrt-x86-64-generic-squashfs-combined-efi.manifest" > sha256sums.txt)
+          ls -lh out/
+          cat out/sha256sums.txt
+
+      - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: immortalwrt-x86-64-generic-direct
+          name: clhouse-immortalwrt-x86-64
           path: out/
           compression-level: 0
           retention-days: 14
 
-      - name: Publish Release
+      - name: Publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release != false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="x86-$(TZ='Asia/Shanghai' date +'%Y.%m.%d_%H.%M.%S')"
           SHA=$(git -C "$WORK/openwrt" rev-parse --short HEAD)
-          {
-            echo "file: ${TARGET_FILE}"
-            echo "source: ${SOURCE_REPO%.git} @ ${SOURCE_BRANCH} (${SHA})"
-            echo "package set: config/seed.config (generated .config is in the direct workflow artifact, run ${GITHUB_RUN_ID})"
-            echo ""
-            echo "sha256:"
-            sha256sum "out/${TARGET_FILE}" | awk '{print $1}'
-          } > release_notes.txt
-          gh release create "$tag" "out/${TARGET_FILE}" --title "$tag" --notes-file release_notes.txt
+          PKG_COUNT=$(wc -l < "out/immortalwrt-x86-64-generic-squashfs-combined-efi.manifest")
+          IMG_SIZE=$(du -h "out/${TARGET_FILE}" | awk '{print $1}')
+          IMG_SHA=$(awk -v f="${TARGET_FILE}" '$2 == f {print $1}' out/sha256sums.txt)
+
+          cat << EOF > release_notes.txt
+          ## CLHouse x86_64 ImmortalWrt Firmware
+
+          - **Target**: \`x86/64 (generic)\` — UEFI SquashFS (\`/boot\` 32M, \`rootfs\` 4020M)
+          - **Upstream Source**: \`${SOURCE_REPO%.git}\` @ \`${SOURCE_BRANCH}\` (\`${SHA}\`)
+          - **Image File**: \`${TARGET_FILE}\` (${IMG_SIZE})
+          - **Installed Packages**: ${PKG_COUNT} (all 35 mandatory CLHouse packages verified)
+          - **SHA256**: \`${IMG_SHA}\`
+
+          > Full generated \`.config\` is archived in Actions Run #${GITHUB_RUN_ID} artifact \`clhouse-immortalwrt-x86-64\`.
+          EOF
+
+          gh release create "$tag" \
+            "out/${TARGET_FILE}" \
+            "out/immortalwrt-x86-64-generic-squashfs-combined-efi.manifest" \
+            "out/sha256sums.txt" \
+            --title "$tag" \
+            --notes-file release_notes.txt
 
       - name: Cleanup Old Artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # keep the newest 5 artifacts named immortalwrt-x86-64-generic-direct
           gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
-            --jq '[.artifacts[] | select(.name == "immortalwrt-x86-64-generic-direct")] | sort_by(.created_at) | reverse | .[5:] | .[].id' | while read -r id; do
+            --jq '[.artifacts[] | select(.name == "clhouse-immortalwrt-x86-64" or .name == "immortalwrt-x86-64-generic-direct")] | sort_by(.created_at) | reverse | .[5:] | .[].id' | while read -r id; do
             [ -n "$id" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/$id" || true
           done

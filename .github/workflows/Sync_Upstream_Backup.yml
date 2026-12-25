@@ -1,0 +1,104 @@
+name: Sync_Upstream_Backup
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Monthly cold-backup of latest upstream x86-64 EFI release: 15th at 20:00 UTC (16th 04:00 CST)
+    - cron: '0 20 15 * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-backup
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: smallprogram/OpenWrtAction
+  TARGET_FILE: immortalwrt-x86-64-generic-squashfs-combined-efi.img.gz
+  KEEP_BACKUPS: 3
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Find Latest Upstream Release Containing Target Image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          releases=$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=15")
+          match=$(echo "$releases" | jq -r --arg f "$TARGET_FILE" '
+            .[] | select(.draft == false) |
+            . as $r |
+            (.assets[] | select(.name == $f)) |
+            "\($r.tag_name)\t\(.browser_download_url)\t\($r.html_url)"
+          ' | head -n 1)
+
+          if [ -z "$match" ]; then
+            echo "::warning::No upstream release containing ${TARGET_FILE} found in last 15 releases."
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          UPSTREAM_TAG=$(echo "$match" | cut -f1)
+          ASSET_URL=$(echo "$match" | cut -f2)
+          RELEASE_URL=$(echo "$match" | cut -f3)
+          BACKUP_TAG="upstream-${UPSTREAM_TAG}"
+
+          echo "Found upstream release: ${UPSTREAM_TAG}"
+          if gh release view "$BACKUP_TAG" >/dev/null 2>&1; then
+            echo "Backup release ${BACKUP_TAG} already exists; skipping."
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          echo "SKIP=false" >> "$GITHUB_ENV"
+          echo "UPSTREAM_TAG=${UPSTREAM_TAG}" >> "$GITHUB_ENV"
+          echo "BACKUP_TAG=${BACKUP_TAG}" >> "$GITHUB_ENV"
+          echo "ASSET_URL=${ASSET_URL}" >> "$GITHUB_ENV"
+          echo "RELEASE_URL=${RELEASE_URL}" >> "$GITHUB_ENV"
+
+      - name: Download, Verify And Archive Upstream Firmware
+        if: env.SKIP != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p backup
+          curl -fSL --retry 3 --retry-delay 5 "${ASSET_URL}" -o "backup/${TARGET_FILE}"
+          gzip -t "backup/${TARGET_FILE}"
+          (cd backup && sha256sum "${TARGET_FILE}" > sha256sums.txt)
+          IMG_SIZE=$(du -h "backup/${TARGET_FILE}" | awk '{print $1}')
+          IMG_SHA=$(awk '{print $1}' backup/sha256sums.txt)
+
+          cat << EOF > backup_notes.txt
+          ## Upstream Cold Backup (${UPSTREAM_REPO})
+
+          - **Upstream Tag**: \`${UPSTREAM_TAG}\`
+          - **Upstream URL**: ${RELEASE_URL}
+          - **Image File**: \`${TARGET_FILE}\` (${IMG_SIZE})
+          - **SHA256**: \`${IMG_SHA}\`
+
+          > Marked as Pre-release so \`releases/latest\` always tracks self-compiled \`x86-*\` firmware builds.
+          EOF
+
+          gh release create "${BACKUP_TAG}" \
+            "backup/${TARGET_FILE}" \
+            "backup/sha256sums.txt" \
+            --title "[Upstream Backup] ${UPSTREAM_TAG}" \
+            --notes-file backup_notes.txt \
+            --prerelease
+
+      - name: Prune Old Upstream Backups
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name | startswith(\"upstream-\"))] | sort_by(.created_at) | reverse | .[${KEEP_BACKUPS}:] | .[].tag_name" | while read -r old_tag; do
+            if [ -n "$old_tag" ]; then
+              echo "Pruning old upstream backup: $old_tag"
+              gh release delete "$old_tag" --yes --cleanup-tag || true
+            fi
+          done

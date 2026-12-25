@@ -1,182 +1,109 @@
 #!/bin/bash
 #
-# Copyright (c) 2019-2025 SmallProgram <https://github.com/smallprogram>
+# CLHouse DIY Part 2 (After feeds update, before feeds install)
 #
-# This is free software, licensed under the MIT License.
-# See /LICENSE for more information.
-#
-# https://github.com/smallprogram/OpenWrtAction
-# File name: diy-part2.sh
-# Description: OpenWrt DIY script part 2 (After Update feeds)
-#
+set -euo pipefail
 
-# Repository root: under GitHub Actions it is the workspace, locally it is derived
-# from this script's location (two levels up: diy_script/immortalwrt_diy -> repo root).
-if [ -z "${PATCHES_SRC_DIR:-}" ]; then
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    PATCHES_SRC_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-fi
-
-
-#------------------------------------------------------移植包------------------------------------------------------------
-# --- 拉取上游仓库 ---
-rm -rf temp_resp
-
-# =================================================================
-# 极速拉取并注入 Feeds 树的函数
-# =================================================================
+# Refresh Go toolchain from upstream openwrt/packages so latest xray-core/sing-box/tailscale always build cleanly
 inject_feed() {
     local repo_url="$1"
     local feed_dir="$2"
     shift 2
     local paths=("$@")
 
-    echo "🚀 正在从 $repo_url 极速拉取至 $feed_dir ..."
-    
-    # 使用稀疏检出极速下载（不会拉取无关代码）
-    git clone --filter=blob:none --sparse --depth=1 "$repo_url" temp_repo > /dev/null 2>&1
-    cd temp_repo
-    git sparse-checkout set "${paths[@]}" > /dev/null 2>&1
-    
-    # 提取上游最新的 Commit 时间戳 (作为兜底时间)
-    local fallback_time=$(git log -1 --format=%cd --date=unix 2>/dev/null)
-    cd ..
+    echo "Refreshing ${paths[*]} from ${repo_url} -> ${feed_dir} ..."
+    rm -rf temp_repo
+    git clone --filter=blob:none --sparse --depth=1 "$repo_url" temp_repo >/dev/null 2>&1
+    (cd temp_repo && git sparse-checkout set "${paths[@]}" >/dev/null 2>&1)
+
+    local fallback_time
+    fallback_time=$(git -C temp_repo log -1 --format=%cd --date=unix 2>/dev/null || date +%s)
 
     for p in "${paths[@]}"; do
         if [ -d "temp_repo/$p" ]; then
-            local pkg_name=$(basename "$p")
-            local dest_path="$feed_dir/$pkg_name"
-            
-            # 1. 动态清理 OpenWrt 软链接 (防止文件类型冲突)
-            local feed_name=$(echo "$feed_dir" | cut -d'/' -f2)
-            local symlink_path="package/feeds/$feed_name/$pkg_name"
+            local pkg_name feed_name symlink_path dest_path file_time
+            pkg_name=$(basename "$p")
+            dest_path="$feed_dir/$pkg_name"
+            feed_name=$(echo "$feed_dir" | cut -d'/' -f2)
+            symlink_path="package/feeds/$feed_name/$pkg_name"
+
             if [ -h "$symlink_path" ] || [ -d "$symlink_path" ]; then
                 rm -rf "$symlink_path"
             fi
-
-            # 2. 清理并覆盖目标目录
             rm -rf "$dest_path"
             cp -r "temp_repo/$p" "$dest_path"
 
-            # 3. 尝试提取文件真实时间戳，如果失败则使用整个库的 commit 时间
-            local file_time=$(cd temp_repo && git log -1 --format=%cd --date=unix -- "$p" 2>/dev/null)
-            if [ -z "$file_time" ]; then
-                file_time=$fallback_time
-            fi
-            
-            # 修改时间戳，欺骗 OpenWrt 编译缓存
+            file_time=$(git -C temp_repo log -1 --format=%cd --date=unix -- "$p" 2>/dev/null || true)
+            [ -z "$file_time" ] && file_time="$fallback_time"
             find "$dest_path" -exec touch -m -d @"$file_time" {} +
-            
-            echo "✅ 已成功注入并伪装时间戳: $pkg_name"
+            echo "Updated package tree: $dest_path"
         fi
     done
 
     rm -rf temp_repo
 }
 
-# =================================================================
-# 执行注入任务 (注意这里的目标目录直接是 feeds 对应的实际目录)
-# =================================================================
+inject_feed "https://github.com/openwrt/packages.git" "feeds/packages/lang" "lang/golang"
 
-# 1. 注入基础依赖包
-inject_feed "https://github.com/openwrt/packages.git" "feeds/packages/lang" \
-    "lang/golang"
+# --- CLHouse Fresh-Install Defaults (ignored when sysupgrade keeps existing config) ---
+# Default LAN IP -> 192.168.8.1, Hostname -> CLHouse
+sed -i 's/192\.168\.1\.1/192.168.8.1/g' package/base-files/files/bin/config_generate
+sed -i "s/hostname='ImmortalWrt'/hostname='CLHouse'/g" package/base-files/files/bin/config_generate
 
-# ssrp需要的依赖包
-inject_feed "https://github.com/coolsnowwolf/packages.git" "feeds/packages/net" \
-    "net/3proxy"
+# --- Static files injected into rootfs ---
+mkdir -p files/etc/sysctl.d files/etc/uci-defaults
 
-# inject_feed "https://github.com/openwrt/luci.git" "feeds/luci/modules" \
-#     "modules/luci-mod-dashboard"
-
-echo "🎉 移植完毕"
-#--------------------------------------------------------------end 移植包--------------------------------------------------------
-
-
-#-----------------------------------------------修改脚本------------------------------------------------------------
-
-# rm appfilter
-rm -rf ./feeds/packages/net/open-app-filter
-
-# Modify default IP
-sed -i 's/192.168.1.1/10.10.0.253/g' package/base-files/files/bin/config_generate
-
-# fixed rust host build download llvm in ci error
-# sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' package/custom_overrides/rust/Makefile
-# grep -q -- '--ci false \\' package/custom_overrides/rust/Makefile || sed -i '/x\.py \\/a \        --ci false \\' package/custom_overrides/rust/Makefile
-
-# inject download package
-mkdir -p dl
-cp -r $PATCHES_SRC_DIR/library/* ./dl/
-
-# inject world-50m.json to banip data
-mkdir -p ./feeds/luci/applications/luci-app-banip/htdocs/luci-static/resources/view/banip/
-cp -a $PATCHES_SRC_DIR/diy_script/custom_packages/banip/world-50m.json ./feeds/luci/applications/luci-app-banip/htdocs/luci-static/resources/view/banip/
-
-
-# --- Modify SSH Configuration (Dropbear -> 2222, OpenSSH -> 22) ---
-
-# 1. 确保 files 目录存在 (在 OpenWrt 源码根目录下)
-mkdir -p files/etc/uci-defaults
-
-# 2. 生成首次启动脚本
-cat << 'EOF' > files/etc/uci-defaults/99-custom-ssh-config
-#!/bin/sh
-
-# --- 1. 停止服务 ---
-# 先停掉 Dropbear，确保它彻底释放 22 端口
-# (在首次启动脚本中执行这步是安全的，不会导致用户掉线，因为此时还没人登录)
-/etc/init.d/dropbear stop
-/etc/init.d/sshd stop 2>/dev/null  # 加上这句以防万一 sshd 已经尝试自启
-
-# --- 2. 配置 Dropbear (UCI) ---
-# 将 Dropbear 端口移至 2222
-uci set dropbear.@dropbear[0].Port='2222'
-uci commit dropbear
-
-# --- 3. 配置 OpenSSH (sshd_config) ---
-SSHD_CONFIG="/etc/ssh/sshd_config"
-if [ -f "$SSHD_CONFIG" ]; then
-    # 允许 Root 登录
-    sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' "$SSHD_CONFIG"
-    # 显式指定端口 22
-    sed -i 's/^#*Port.*/Port 22/' "$SSHD_CONFIG"
-fi
-
-# --- 4. 同步密钥 (可选) ---
-# mkdir -p /root/.ssh
-# if [ ! -L /root/.ssh/authorized_keys ]; then
-#     [ -f /root/.ssh/authorized_keys ] && mv /root/.ssh/authorized_keys /root/.ssh/authorized_keys.bak
-#     ln -s /etc/dropbear/authorized_keys /root/.ssh/authorized_keys
-# fi
-
-# --- 5. 按顺序启动服务 ---
-
-# 第一步：启动 Dropbear
-# 此时配置已生效，它会乖乖去占 2222，绝对不会碰 22
-/etc/init.d/dropbear start
-
-# 第二步：启动 OpenSSH
-# 此时 22 端口绝对是空闲的，OpenSSH 可以顺利接管
-/etc/init.d/sshd enable
-/etc/init.d/sshd start
-
-exit 0
-EOF
-
-# 3. 赋予脚本执行权限
-chmod +x files/etc/uci-defaults/99-custom-ssh-config
-
-# --- End Modify SSH Configuration ---
-
-# --- Enable BBR ---
-mkdir -p files/etc/sysctl.d
+# Enable TCP BBR
 cat << 'EOF' > files/etc/sysctl.d/99-bbr.conf
 net.ipv4.tcp_congestion_control=bbr
 EOF
-# --- End BBR Configuration ---
 
-#------------------------------------------------end 修改脚本-------------------------------------------------------
+# First-boot initialization (safe for both fresh flash and sysupgrade -k)
+cat << 'EOF' > files/etc/uci-defaults/99-clhouse-defaults
+#!/bin/sh
 
+# 1. Keep OpenSSH on port 22 and move Dropbear to 2222 so they never collide
+if uci -q get dropbear.@dropbear[0] >/dev/null 2>&1; then
+    cur_port="$(uci -q get dropbear.@dropbear[0].Port)"
+    if [ -z "$cur_port" ] || [ "$cur_port" = "22" ]; then
+        /etc/init.d/dropbear stop 2>/dev/null || true
+        uci set dropbear.@dropbear[0].Port='2222'
+        uci commit dropbear
+    fi
+fi
 
-echo "DIY2 is complate!"
+SSHD_CONFIG="/etc/ssh/sshd_config"
+if [ -f "$SSHD_CONFIG" ]; then
+    sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' "$SSHD_CONFIG"
+    sed -i 's/^#*Port.*/Port 22/' "$SSHD_CONFIG"
+fi
+
+if [ -x /etc/init.d/sshd ]; then
+    /etc/init.d/sshd enable 2>/dev/null || true
+    /etc/init.d/sshd restart 2>/dev/null || /etc/init.d/sshd start 2>/dev/null || true
+fi
+
+# 2. Default LuCI theme to Vantage only on fresh install (preserve existing user theme on upgrade)
+cur_media="$(uci -q get luci.main.mediaurlbase)"
+if [ -z "$cur_media" ] || [ "$cur_media" = "/luci-static/bootstrap" ]; then
+    if [ -d /www/luci-static/vantage ]; then
+        uci set luci.themes.Vantage='/luci-static/vantage'
+        uci set luci.main.mediaurlbase='/luci-static/vantage'
+        uci commit luci
+    fi
+fi
+
+# 3. Default ghfu repo to chenwhao/CLhouse-x86-firmware only on fresh install
+if uci -q get ghfu.main >/dev/null 2>&1; then
+    cur_sel="$(uci -q get ghfu.main.selected_release)"
+    if [ -z "$cur_sel" ]; then
+        uci set ghfu.main.github_repo='chenwhao/CLhouse-x86-firmware'
+        uci commit ghfu
+    fi
+fi
+
+exit 0
+EOF
+chmod +x files/etc/uci-defaults/99-clhouse-defaults
+
+echo "CLHouse DIY Part 2 complete."
