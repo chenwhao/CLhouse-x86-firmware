@@ -116,8 +116,9 @@ jobs:
           echo "=== Enabled Packages Count ==="
           grep -c '^CONFIG_PACKAGE_.*=y$' .config
           # Guard against accidental Rust host toolchain pull-in
-          if grep -q '^CONFIG_PACKAGE_shadowsocks-rust' .config; then
-            echo "::warning::shadowsocks-rust was selected in .config!"
+          if grep -qE '^CONFIG_(PACKAGE_shadowsocks-rust|RUBY_ENABLE_YJIT)=y' .config; then
+            echo "::warning::Rust-dependent package/option was selected in .config!"
+            grep -E '^CONFIG_(PACKAGE_shadowsocks-rust|RUBY_ENABLE_YJIT)=y' .config
           fi
 
       - name: Download Packages
